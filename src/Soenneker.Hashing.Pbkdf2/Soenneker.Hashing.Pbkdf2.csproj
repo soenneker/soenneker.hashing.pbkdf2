@@ -46,6 +46,6 @@
     </ItemGroup>
 
     <ItemGroup>
-      <PackageReference Include="Soenneker.Hashing.Phc" Version="11.0.38" />
+      <PackageReference Include="Soenneker.Hashing.Phc" Version="11.0.39" />
     </ItemGroup>
 </Project>
