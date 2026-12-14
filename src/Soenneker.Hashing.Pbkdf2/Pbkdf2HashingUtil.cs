@@ -4,7 +4,6 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
-using Soenneker.Hashing.Phc;
 
 namespace Soenneker.Hashing.Pbkdf2;
 
@@ -25,6 +24,7 @@ public static class Pbkdf2HashingUtil
     private const int _minHashBytes = 16;
     private const int _maxHashBytes = 128;
     private const int _maxRecordChars = 512;
+    private static readonly SearchValues<char> _base64Alphabet = SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Base64EncodedMaxLen(int byteLen) => (byteLen + 2) / 3 * 4;
@@ -54,27 +54,13 @@ public static class Pbkdf2HashingUtil
         if (dest.Length < needed)
             return false;
 
-        byte[]? saltArr = null;
-        byte[]? pwdArr = null;
-        byte[]? hashArr = null;
-        var pwdCount = 0;
-
-        Span<byte> salt = saltBytes <= 64 ? stackalloc byte[saltBytes] : (saltArr = ArrayPool<byte>.Shared.Rent(saltBytes)).AsSpan(0, saltBytes);
-        Span<byte> hash = hashBytes <= 64 ? stackalloc byte[hashBytes] : (hashArr = ArrayPool<byte>.Shared.Rent(hashBytes)).AsSpan(0, hashBytes);
-
+        // The parameter limits bound these buffers to 64 and 128 bytes.
+        Span<byte> salt = stackalloc byte[saltBytes];
+        Span<byte> hash = stackalloc byte[hashBytes];
         try
         {
-            // Salt
             RandomNumberGenerator.Fill(salt);
-
-            // UTF-8 secret -> pooled bytes
-            pwdCount = Encoding.UTF8.GetByteCount(secret);
-            pwdArr = ArrayPool<byte>.Shared.Rent(pwdCount);
-            Span<byte> pwd = pwdArr.AsSpan(0, pwdCount);
-            _ = Encoding.UTF8.GetBytes(secret, pwd);
-
-            // Derive
-            Rfc2898DeriveBytes.Pbkdf2(pwd, salt, hash, iterations, HashAlgorithmName.SHA256);
+            Derive(secret, salt, hash, iterations);
 
             _identifierPrefix.AsSpan().CopyTo(dest);
             int position = _identifierPrefix.Length;
@@ -91,23 +77,26 @@ public static class Pbkdf2HashingUtil
         }
         finally
         {
-            if (pwdArr is not null)
-            {
-                // Secret material: clear only the bytes we wrote, then return without clearing the whole rented buffer.
-                CryptographicOperations.ZeroMemory(pwdArr.AsSpan(0, pwdCount));
-                ArrayPool<byte>.Shared.Return(pwdArr, clearArray: false);
-            }
-
             CryptographicOperations.ZeroMemory(hash);
-            if (hashArr is not null)
-                ArrayPool<byte>.Shared.Return(hashArr, clearArray: false);
+            CryptographicOperations.ZeroMemory(salt);
+        }
+    }
 
-            // Salt isn’t secret, but clear if pooled
-            if (saltArr is not null)
-            {
-                CryptographicOperations.ZeroMemory(salt);
-                ArrayPool<byte>.Shared.Return(saltArr, clearArray: false);
-            }
+    private static void Derive(ReadOnlySpan<char> secret, ReadOnlySpan<byte> salt, Span<byte> hash, int iterations)
+    {
+        int size = secret.Length <= 128 ? secret.Length * 3 : Encoding.UTF8.GetByteCount(secret);
+        byte[]? rented = null;
+        Span<byte> password = size <= 512 ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(secret, password);
+            Rfc2898DeriveBytes.Pbkdf2(password[..written], salt, hash, iterations, HashAlgorithmName.SHA256);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -130,23 +119,17 @@ public static class Pbkdf2HashingUtil
         int hashB64Max = Base64EncodedMaxLen(hashBytes);
         int upper = _identifier.Length + _iterationsParameter.Length + 15 + saltB64Max + hashB64Max;
 
-        char[] arr = ArrayPool<char>.Shared.Rent(upper);
-
+        Span<char> buffer = stackalloc char[upper];
         try
         {
-            if (!TryHashToSpan(secret, arr, out int written, iterations, saltBytes, hashBytes))
+            if (!TryHashToSpan(secret, buffer, out int written, iterations, saltBytes, hashBytes))
                 throw new InvalidOperationException("PBKDF2 hash failed.");
 
-            // This string allocation is unavoidable if the API returns string.
-            string s = new(arr.AsSpan(0, written));
-
-            // Clear the buffer that held sensitive chars before returning it.
-            Array.Clear(arr, 0, written);
-            return s;
+            return new string(buffer[..written]);
         }
         finally
         {
-            ArrayPool<char>.Shared.Return(arr, clearArray: false); // already cleared the written prefix
+            buffer.Clear();
         }
     }
 
@@ -168,11 +151,9 @@ public static class Pbkdf2HashingUtil
     /// <returns><see langword="true"/> when the record has valid PBKDF2-SHA256 syntax, parameters, salt, and hash; otherwise, <see langword="false"/>.</returns>
     public static bool IsValidPhc(ReadOnlySpan<char> phc)
     {
-        if (!TryParsePhc(phc, out PhcString? record, out _))
-            return false;
-
-        return HasValidDecodedLength(record!.Salt!, _minSaltBytes, _maxSaltBytes) &&
-               HasValidDecodedLength(record.Hash!, _minHashBytes, _maxHashBytes);
+        return TryParsePhc(phc, out ReadOnlySpan<char> salt, out ReadOnlySpan<char> hash, out _) &&
+               HasValidDecodedLength(salt, _minSaltBytes, _maxSaltBytes) &&
+               HasValidDecodedLength(hash, _minHashBytes, _maxHashBytes);
     }
 
     /// <summary>
@@ -190,108 +171,26 @@ public static class Pbkdf2HashingUtil
     /// <returns>true if span-first verifier; avoids allocating intermediate strings and never materializes the secret as a string; otherwise, false.</returns>
     public static bool Verify(ReadOnlySpan<char> secret, ReadOnlySpan<char> phc)
     {
-        if (secret.IsEmpty || !TryParsePhc(phc, out PhcString? record, out int iterations))
+        if (secret.IsEmpty || !TryParsePhc(phc, out ReadOnlySpan<char> saltB64, out ReadOnlySpan<char> hashB64, out int iterations))
             return false;
 
-        ReadOnlySpan<char> saltB64 = record!.Salt;
-        ReadOnlySpan<char> hashB64 = record.Hash;
-
-        if (saltB64.Length > Base64EncodedMaxLen(_maxSaltBytes) || hashB64.Length > Base64EncodedMaxLen(_maxHashBytes))
-            return false;
-
-        int saltMax = (saltB64.Length + 3) / 4 * 3;
-        int hashMax = (hashB64.Length + 3) / 4 * 3;
-
-        byte[]? saltArr = saltMax <= 64 ? null : ArrayPool<byte>.Shared.Rent(saltMax);
-        Span<byte> salt = saltArr is null ? stackalloc byte[saltMax] : saltArr.AsSpan(0, saltMax);
-
-        if (!TryDecodePhcBase64(saltB64, salt, out int saltLen))
-        {
-            if (saltArr is not null)
-            {
-                // salt isn't secret, but don't leak caller input / decoded bytes
-                CryptographicOperations.ZeroMemory(saltArr.AsSpan(0, saltMax));
-                ArrayPool<byte>.Shared.Return(saltArr, clearArray: false);
-            }
-
-            return false;
-        }
-
-        salt = salt.Slice(0, saltLen);
-
-        if (saltLen is < _minSaltBytes or > _maxSaltBytes)
-        {
-            CryptographicOperations.ZeroMemory(salt);
-            if (saltArr is not null)
-                ArrayPool<byte>.Shared.Return(saltArr, clearArray: false);
-            return false;
-        }
-
-        byte[]? expectedArr = hashMax <= 64 ? null : ArrayPool<byte>.Shared.Rent(hashMax);
-        Span<byte> expected = expectedArr is null ? stackalloc byte[hashMax] : expectedArr.AsSpan(0, hashMax);
-
-        if (!TryDecodePhcBase64(hashB64, expected, out int expectedLen))
-        {
-            if (expectedArr is not null)
-            {
-                CryptographicOperations.ZeroMemory(expectedArr.AsSpan(0, hashMax));
-                ArrayPool<byte>.Shared.Return(expectedArr, clearArray: false);
-            }
-
-            if (saltArr is not null)
-            {
-                CryptographicOperations.ZeroMemory(saltArr.AsSpan(0, saltMax));
-                ArrayPool<byte>.Shared.Return(saltArr, clearArray: false);
-            }
-
-            return false;
-        }
-
-        expected = expected.Slice(0, expectedLen);
-
-        if (expectedLen is < _minHashBytes or > _maxHashBytes)
-        {
-            CryptographicOperations.ZeroMemory(expected);
-            if (expectedArr is not null)
-                ArrayPool<byte>.Shared.Return(expectedArr, clearArray: false);
-
-            CryptographicOperations.ZeroMemory(salt);
-            if (saltArr is not null)
-                ArrayPool<byte>.Shared.Return(saltArr, clearArray: false);
-            return false;
-        }
-
-        // Secret -> UTF8 bytes (pooled)
-        int pwdCount = Encoding.UTF8.GetByteCount(secret);
-        byte[] pwdArr = ArrayPool<byte>.Shared.Rent(pwdCount);
-        Span<byte> pwd = pwdArr.AsSpan(0, pwdCount);
-        _ = Encoding.UTF8.GetBytes(secret, pwd);
-
-        byte[]? derivedArr = expectedLen <= 64 ? null : ArrayPool<byte>.Shared.Rent(expectedLen);
-        Span<byte> derived = derivedArr is null ? stackalloc byte[expectedLen] : derivedArr.AsSpan(0, expectedLen);
-
+        Span<byte> salt = stackalloc byte[_maxSaltBytes];
+        Span<byte> expected = stackalloc byte[_maxHashBytes];
+        Span<byte> derived = stackalloc byte[_maxHashBytes];
         try
         {
-            Rfc2898DeriveBytes.Pbkdf2(pwd, salt, derived, iterations, HashAlgorithmName.SHA256);
-            return derived.Length == expected.Length && CryptographicOperations.FixedTimeEquals(derived, expected);
+            if (!TryDecodePhcBase64(saltB64, salt, out int saltLen) || !TryDecodePhcBase64(hashB64, expected, out int hashLen) ||
+                !ParametersAreSafe(iterations, saltLen, hashLen))
+                return false;
+
+            Derive(secret, salt[..saltLen], derived[..hashLen], iterations);
+            return CryptographicOperations.FixedTimeEquals(derived[..hashLen], expected[..hashLen]);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(pwd);
-            ArrayPool<byte>.Shared.Return(pwdArr, clearArray: false);
-
             CryptographicOperations.ZeroMemory(derived);
-            if (derivedArr is not null)
-                ArrayPool<byte>.Shared.Return(derivedArr, clearArray: false);
-
             CryptographicOperations.ZeroMemory(expected);
-            if (expectedArr is not null)
-                ArrayPool<byte>.Shared.Return(expectedArr, clearArray: false);
-
-            // salt not strictly secret, but wipe pooled memory anyway
             CryptographicOperations.ZeroMemory(salt);
-            if (saltArr is not null)
-                ArrayPool<byte>.Shared.Return(saltArr, clearArray: false);
         }
     }
 
@@ -307,19 +206,42 @@ public static class Pbkdf2HashingUtil
         iterations is >= 1 and <= _maxIterations && saltBytes is >= _minSaltBytes and <= _maxSaltBytes &&
         hashBytes is >= _minHashBytes and <= _maxHashBytes;
 
-    private static bool TryParsePhc(ReadOnlySpan<char> phc, out PhcString? record, out int iterations)
+    private static bool TryParsePhc(ReadOnlySpan<char> phc, out ReadOnlySpan<char> salt, out ReadOnlySpan<char> hash, out int iterations)
     {
-        record = null;
+        salt = hash = default;
         iterations = 0;
-
-        if (phc.IsEmpty || phc.Length > _maxRecordChars || !phc.StartsWith(_identifierPrefix, StringComparison.Ordinal) ||
-            !PhcFormatter.TryParse(phc.ToString(), out record))
+        const string prefix = _identifierPrefix + "i=";
+        if (phc.Length > _maxRecordChars || !phc.StartsWith(prefix, StringComparison.Ordinal))
             return false;
 
-        return record!.Identifier.Equals(_identifier, StringComparison.Ordinal) && record.Version is null && record.Parameters.Count == 1 &&
-               record.TryGetParameter(_iterationsParameter, out string? iterationsText) && record.Salt is not null && record.Hash is not null &&
-               int.TryParse(iterationsText, NumberStyles.None, CultureInfo.InvariantCulture, out iterations) && iterations is > 0 and <= _maxIterations &&
-               record.Salt.Length <= Base64EncodedMaxLen(_maxSaltBytes) && record.Hash.Length <= Base64EncodedMaxLen(_maxHashBytes);
+        // This algorithm accepts exactly one iteration parameter and two unpadded Base64 fields.
+        ReadOnlySpan<char> fields = phc[prefix.Length..];
+        int separator = fields.IndexOf('$');
+        if (separator <= 0)
+            return false;
+
+        foreach (char digit in fields[..separator])
+        {
+            if (!char.IsAsciiDigit(digit))
+                return false;
+
+            // Check each digit before another multiplication can overflow.
+            iterations = iterations * 10 + (digit - '0');
+            if (iterations > _maxIterations)
+                return false;
+        }
+
+        if (iterations == 0)
+            return false;
+
+        fields = fields[(separator + 1)..];
+        separator = fields.IndexOf('$');
+        if (separator <= 0 || separator > Base64EncodedMaxLen(_maxSaltBytes))
+            return false;
+
+        salt = fields[..separator];
+        hash = fields[(separator + 1)..];
+        return !hash.IsEmpty && hash.Length <= Base64EncodedMaxLen(_maxHashBytes);
     }
 
     private static bool HasValidDecodedLength(ReadOnlySpan<char> value, int minimum, int maximum)
@@ -331,7 +253,17 @@ public static class Pbkdf2HashingUtil
 
     private static bool TryDecodePhcBase64(ReadOnlySpan<char> value, Span<byte> destination, out int bytesWritten)
     {
+        // Convert accepts whitespace and padding, both disallowed in the PHC fields.
+        if (value.ContainsAnyExcept(_base64Alphabet))
+        {
+            bytesWritten = 0;
+            return false;
+        }
+
         int padding = (4 - value.Length % 4) % 4;
+        if (padding == 0)
+            return Convert.TryFromBase64Chars(value, destination, out bytesWritten);
+
         Span<char> padded = stackalloc char[value.Length + padding];
         value.CopyTo(padded);
         padded[value.Length..].Fill('=');
