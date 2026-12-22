@@ -20,8 +20,8 @@ public sealed class Pbkdf2HashingUtilTests : HostedUnitTest
     [Test]
     [Arguments("password")]
     [Arguments("correct horse battery staple")]
-    [Arguments("p�ssw�rd")] // UTF-8 non-ASCII
-    [Arguments("emoji ????")]
+    [Arguments("pässwörd")] // UTF-8 non-ASCII
+    [Arguments("emoji 🔑🔒")]
     [Arguments("   leading and trailing   ")]
     public void Hash_Then_Verify_Roundtrip_Succeeds(string secret)
     {
